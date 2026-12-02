@@ -970,6 +970,31 @@ class TestPreprocessHooks(unittest.TestCase):
 
         np.testing.assert_array_equal(_run(1), _run(7))
 
+    def test_parallel_resize_matches_single_worker(self) -> None:
+        """Parallel binning preserves channel order and the downstream dF/F."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            inp = tmp / "input"
+            inp.mkdir()
+            self._write_tiff(inp, T=24, H=256, W=256)
+            results = []
+            for workers in (1, 8):
+                out = tmp / f"out_{workers}"
+                out.mkdir()
+                cfg = self._make_config(inp, out)
+                cfg.registration_batch_size = 24
+                with mock.patch("asvimg.preprocess.os.cpu_count", return_value=workers):
+                    PreprocessRunner(cfg).run()
+                results.append([
+                    np.load(out / "reg_Ch0.npy"),
+                    np.load(out / "reg_Ch1.npy"),
+                    np.load(out / "dff_BL.npy"),
+                ])
+            for serial, parallel in zip(*results):
+                np.testing.assert_array_equal(serial, parallel)
+
     def test_continuous_reg_ch_per_channel(self) -> None:
         """Each channel is one continuous (T,H,W) reg_Ch file (+ dff) under
         either dF/F read strategy."""

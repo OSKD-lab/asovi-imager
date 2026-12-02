@@ -13,6 +13,8 @@ stages save in.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
 import sys
 import time
 from dataclasses import asdict
@@ -324,7 +326,13 @@ class PreprocessRunner:
             if pbar is not None:
                 pbar.set_description("Registration")
             t0 = time.perf_counter()
-            stacked = np.stack(buf_frames).astype(np.float64)  # (N, H, W)
+            # The default registrator converts each chunk to float32 before its
+            # FFT. Build that dtype directly instead of holding a float64 copy
+            # of the whole batch. Keep float64 when registration is disabled so
+            # the existing resize/rounding path stays unchanged.
+            stacked = np.stack(
+                buf_frames, dtype=np.float32 if self.config.do_registration else np.float64
+            )  # (N, H, W)
             if self.config.do_registration:
                 # on_frame fires per frame INSIDE the batch, so the progress bar
                 # advances smoothly during registration instead of jumping per batch.
@@ -337,22 +345,31 @@ class PreprocessRunner:
             else:
                 reg_np = stacked  # motion correction off: no shift
                 _advance_progress(len(buf_ch))
-            for j, ch in enumerate(buf_ch):
-                off = write_off[ch]
-                if off < T_per_ch[ch]:
-                    # A subpixel Fourier shift rings around sharp edges and can
-                    # overshoot the input max, so a saturated pixel lands above
-                    # 65535. A raw C cast would WRAP it to near-black (and poison
-                    # meanImage -> annotation -> dF/F); MATLAB's uint16() saturates.
-                    r_u16 = (
-                        np.clip(self._resize_image(reg_np[j]), 0, np.iinfo(np.uint16).max)
-                        .round()
-                        .astype(np.uint16)
-                    )
-                    reg_mm[ch][off] = r_u16
-                    mean_sum[ch] += r_u16
-                    write_off[ch] += 1
-                    stats.channel_frame_counts[f"Ch{ch}"] += 1
+            def _save_resized(resized) -> None:
+                for j, r_u16 in enumerate(resized):
+                    ch = buf_ch[j]
+                    off = write_off[ch]
+                    if off < T_per_ch[ch]:
+                        reg_mm[ch][off] = r_u16
+                        mean_sum[ch] += r_u16
+                        write_off[ch] += 1
+                        stats.channel_frame_counts[f"Ch{ch}"] += 1
+
+            # Like neo2p's bounded frame pass, resize independent frames in
+            # parallel, then write them in acquisition order. skimage's native
+            # resize releases the GIL; small batches and images stay sequential
+            # to avoid the cost of starting workers.
+            workers = min(8, os.cpu_count() or 1)
+            if (
+                self.config.binning > 0
+                and len(reg_np) >= 8
+                and reg_np.shape[1] * reg_np.shape[2] >= 256 * 256
+                and workers > 1
+            ):
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    _save_resized(pool.map(self._resize_to_uint16, reg_np))
+            else:
+                _save_resized(map(self._resize_to_uint16, reg_np))
             stats.align_seconds += time.perf_counter() - t0
             buf_frames.clear()
             buf_ch.clear()
@@ -1130,6 +1147,15 @@ class PreprocessRunner:
             preserve_range=True,
             anti_aliasing=True,
             mode="reflect",
+        )
+
+    def _resize_to_uint16(self, image: np.ndarray) -> np.ndarray:
+        # Fourier shifts can overshoot 65535 near a sharp edge. Saturate before
+        # the uint16 cast, as MATLAB does, instead of wrapping to near-black.
+        return (
+            np.clip(self._resize_image(image), 0, np.iinfo(np.uint16).max)
+            .round()
+            .astype(np.uint16)
         )
 
 
